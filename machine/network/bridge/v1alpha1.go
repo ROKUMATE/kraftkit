@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 
 	networkv1alpha1 "kraftkit.sh/api/network/v1alpha1"
+	"kraftkit.sh/log"
 	"kraftkit.sh/machine/network/macaddr"
 )
 
@@ -448,6 +449,11 @@ func (service *v1alpha1Network) Delete(ctx context.Context, network *networkv1al
 		// Get the link.
 		link, err := netlink.LinkByName(iface.Spec.IfName)
 		if err != nil {
+			// If link was already deleted externally, skip it
+			if err.Error() == "Link not found" {
+				log.G(ctx).Warnf("interface %s already deleted (was it removed externally?)", iface.Spec.IfName)
+				continue
+			}
 			return network, fmt.Errorf("could not get %s link: %v", iface.Spec.IfName, err)
 		}
 
@@ -474,6 +480,11 @@ func (service *v1alpha1Network) Delete(ctx context.Context, network *networkv1al
 	// Get the bridge link.
 	link, err := netlink.LinkByName(network.Spec.IfName)
 	if err != nil {
+		// If bridge was already deleted externally, we can safely return
+		if err.Error() == "Link not found" {
+			log.G(ctx).Warnf("bridge %s already deleted (was it removed externally?)", network.Name)
+			return nil, nil
+		}
 		return network, fmt.Errorf("getting bridge %s failed: %v", network.Name, err)
 	}
 
@@ -525,6 +536,10 @@ func (service *v1alpha1Network) Get(ctx context.Context, network *networkv1alpha
 
 	link, err := netlink.LinkByName(network.Spec.IfName)
 	if err != nil {
+		// If the link was deleted externally, return an error instead of crashing
+		if err.Error() == "Link not found" {
+			return network, fmt.Errorf("network interface %s no longer exists (was it deleted externally?)", network.Spec.IfName)
+		}
 		return network, fmt.Errorf("could not get link %s: %v", network.Spec.IfName, err)
 	}
 
@@ -571,15 +586,19 @@ func (service *v1alpha1Network) List(ctx context.Context, networks *networkv1alp
 	knownBridges := make(map[string]bool, len(networks.Items))
 
 	// Update existing known networks
-	for i, network := range networks.Items {
+	validNetworks := make([]networkv1alpha1.Network, 0, len(networks.Items))
+	for _, network := range networks.Items {
 		network, err := service.Get(ctx, &network)
 		if err != nil {
-			continue // TODO(nderjung): error groups
+			// Skip networks that no longer exist (e.g., deleted externally)
+			log.G(ctx).Debugf("skipping network %s: %v", network.Name, err)
+			continue
 		}
 
-		networks.Items[i] = *network
+		validNetworks = append(validNetworks, *network)
 		knownBridges[network.Spec.IfName] = true
 	}
+	networks.Items = validNetworks
 
 	handle, err := netlink.NewHandle()
 	if err != nil {
